@@ -21,7 +21,7 @@ def main():
         env=env,
     )
 
-    # ساخت کاربر milad در صورت عدم وجود و اعطای دسترسی sudo بدون رمز
+    # ساخت کاربر milad و اعطای دسترسی sudo بدون رمز
     run(f"id -u {rdp_user} >/dev/null 2>&1 || sudo useradd -m -s /bin/bash -G sudo {rdp_user}")
     run(f'echo "{rdp_user}:{rdp_pass}" | sudo chpasswd')
     run(f'echo "{rdp_user} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/{rdp_user} >/dev/null')
