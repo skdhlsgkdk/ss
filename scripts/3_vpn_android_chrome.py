@@ -8,9 +8,13 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
-HISTORY_FILE = os.path.abspath("used_vpngate_servers.json")
+CF_ACCOUNT_ID = "9f710cc84c5dc13348557e9547e1153f"
+CF_NAMESPACE_ID = "f117b3acb7964b60b81eb4e0f2a38521"
+CF_KV_KEY = "used_ips"
+
 VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 CONNECT_TIMEOUT = 30
 NETNS_NAME = "vpnns"
@@ -36,6 +40,80 @@ COUNTRY_LANG_MAP = {
     "HK": "zh-HK,zh;q=0.9,en;q=0.8",
     "TW": "zh-TW,zh;q=0.9,en;q=0.8",
 }
+
+
+def get_cf_token():
+    token = os.environ.get("CF_API_TOKEN", "").strip()
+    if not token and os.path.exists("/etc/environment"):
+        try:
+            with open("/etc/environment", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("CF_API_TOKEN="):
+                        token = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except Exception:
+            pass
+    return token
+
+
+def load_history():
+    token = get_cf_token()
+    if not token:
+        print("[!] هشدار: توکن CF_API_TOKEN در متغیرهای محیطی یافت نشد.")
+        return {"used_ips": []}
+
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+        f"/storage/kv/namespaces/{CF_NAMESPACE_ID}/values/{CF_KV_KEY}"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("used_ips"), list):
+                return data
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print(f"[!] خطا در خواندن حافظه کلودفلر ({e.code})")
+    except Exception as e:
+        print(f"[!] خطای شبکه هنگام خواندن از کلودفلر: {e}")
+
+    return {"used_ips": []}
+
+
+def save_history(history):
+    token = get_cf_token()
+    if not token:
+        return
+
+    remote = load_history()
+    merged_ips = list(dict.fromkeys(remote.get("used_ips", []) + history.get("used_ips", [])))
+    history["used_ips"] = merged_ips
+
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+        f"/storage/kv/namespaces/{CF_NAMESPACE_ID}/values/{CF_KV_KEY}"
+    )
+    payload = json.dumps(history, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status == 200:
+                print(f"[*] حافظه کلودفلر به‌روزرسانی شد (کل IPهای ثبت‌شده: {len(merged_ips)}).")
+    except Exception as e:
+        print(f"[!] خطا در ذخیره حافظه در کلودفلر: {e}")
 
 
 def ensure_dependencies():
@@ -71,6 +149,20 @@ def get_real_chrome_version():
     except Exception:
         pass
     return "158", "158.0.0.0"
+
+
+def detect_active_display(username):
+    env_disp = os.environ.get("DISPLAY", "").strip()
+    if env_disp:
+        return env_disp
+    try:
+        out = subprocess.check_output(["ps", "-u", username, "-o", "args="], text=True)
+        m = re.search(r"Xorg\s+(:\d+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return ":10.0"
 
 
 def setup_isolated_netns():
@@ -134,23 +226,6 @@ def cleanup_netns():
     subprocess.run("sudo pkill -9 openvpn 2>/dev/null || true", shell=True, check=False)
     subprocess.run(f"sudo ip netns del {NETNS_NAME} 2>/dev/null || true", shell=True, check=False)
     subprocess.run("sudo ip link del veth_host 2>/dev/null || true", shell=True, check=False)
-
-
-def load_history():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {"used_ips": []}
-
-
-def save_history(history):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2, ensure_ascii=False)
 
 
 def get_ip_info(use_netns=False):
@@ -550,8 +625,8 @@ def launch_android_chrome_and_wait(timezone_str, country_code):
     )
 
     current_user = os.environ.get("USER", "milad")
-    display = os.environ.get("DISPLAY", ":10.0")
-    xauth = os.environ.get("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
+    display = detect_active_display(current_user)
+    xauth = os.environ.get("XAUTHORITY", os.path.expanduser(f"~{current_user}/.Xauthority"))
 
     chrome_cmd = [
         "sudo", "ip", "netns", "exec", NETNS_NAME,
@@ -608,6 +683,7 @@ def main():
         while True:
             history = load_history()
             used_set = set(history.get("used_ips", []))
+            print(f"[*] تعداد سرورهای استفاده‌شده در حافظه کلودفلر: {len(used_set)}")
 
             try:
                 servers = fetch_vpngate_servers()
