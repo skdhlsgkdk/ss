@@ -10,8 +10,9 @@ def run(cmd, env=None):
 def main():
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
+    rdp_user = env.get("RDP_USERNAME", "milad").strip() or "milad"
     rdp_pass = env.get("RDP_PASSWORD", "runner1234")
-    current_user = env.get("USER", "runner")
+    workspace = env.get("GITHUB_WORKSPACE", os.getcwd())
 
     print("=== شروع نصب محیط دسکتاپ XFCE و XRDP ===")
     run("sudo apt-get update -y", env=env)
@@ -20,13 +21,28 @@ def main():
         env=env,
     )
 
-    with open(os.path.expanduser("~/.xsession"), "w", encoding="utf-8") as f:
-        f.write("xfce4-session\n")
+    # ساخت کاربر milad در صورت عدم وجود و اعطای دسترسی sudo بدون رمز
+    run(f"id -u {rdp_user} >/dev/null 2>&1 || sudo useradd -m -s /bin/bash -G sudo {rdp_user}")
+    run(f'echo "{rdp_user}:{rdp_pass}" | sudo chpasswd')
+    run(f'echo "{rdp_user} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/{rdp_user} >/dev/null')
+    run(f"sudo chmod 0440 /etc/sudoers.d/{rdp_user}")
 
-    run(f'echo "{current_user}:{rdp_pass}" | sudo chpasswd')
+    user_home = f"/home/{rdp_user}"
+    with open("/tmp/user_xsession", "w", encoding="utf-8") as f:
+        f.write("xfce4-session\n")
+    run(f"sudo cp /tmp/user_xsession {user_home}/.xsession")
+    run(f"sudo chown {rdp_user}:{rdp_user} {user_home}/.xsession")
+
+    # دادن دسترسی کامل پوشه ریپازیتوری به کاربر milad و ساخت میانبر ~/project
+    run("sudo chmod a+x /home/runner /home/runner/work 2>/dev/null || true")
+    if os.path.exists(workspace):
+        run(f"sudo chown -R {rdp_user}:{rdp_user} {workspace}")
+        run(f"sudo ln -sfn {workspace} {user_home}/project")
+        run(f"sudo chown -h {rdp_user}:{rdp_user} {user_home}/project")
+
     run("sudo systemctl enable xrdp || true")
     run("sudo service xrdp restart || true")
-    print("=== نصب XFCE با موفقیت به پایان رسید ===")
+    print(f"=== نصب XFCE و تنظیم کاربر {rdp_user} با موفقیت انجام شد ===")
 
 
 if __name__ == "__main__":
