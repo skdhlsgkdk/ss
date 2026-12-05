@@ -11,6 +11,10 @@ on:
         description: 'مدت زمان روشن ماندن سرور (دقیقه - حداکثر 360)'
         type: string
         default: '360'
+      rdp_username:
+        description: 'نام کاربری ورود به دسکتاپ XRDP'
+        type: string
+        default: 'milad'
       rdp_password:
         description: 'رمز عبور ورود به دسکتاپ XRDP'
         type: string
@@ -44,6 +48,7 @@ jobs:
       - name: Install XFCE Desktop
         if: ${{ github.event.inputs.auto_setup == 'true' }}
         env:
+          RDP_USERNAME: ${{ github.event.inputs.rdp_username }}
           RDP_PASSWORD: ${{ github.event.inputs.rdp_password }}
         run: python3 scripts/1_install_xfce.py
 
@@ -59,7 +64,7 @@ jobs:
           echo "--------------------------------------------------------"
           echo "Computer / IP : ${TS_IP}"
           echo "Port          : 3389"
-          echo "Username      : $USER"
+          echo "Username      : ${{ github.event.inputs.rdp_username }}"
           echo "Password      : ${{ github.event.inputs.rdp_password }}"
           echo "========================================================"
 
