@@ -50,7 +50,12 @@ jobs:
         env:
           RDP_USERNAME: ${{ github.event.inputs.rdp_username }}
           RDP_PASSWORD: ${{ github.event.inputs.rdp_password }}
-        run: python3 scripts/1_install_xfce.py
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ]; then
+            echo "CF_API_TOKEN=${CF_API_TOKEN}" | sudo tee -a /etc/environment >/dev/null
+          fi
+          python3 scripts/1_install_xfce.py
 
       - name: Install Google Chrome
         if: ${{ github.event.inputs.auto_setup == 'true' }}
