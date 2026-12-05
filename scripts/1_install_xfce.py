@@ -30,33 +30,53 @@ def main():
 
     user_home = f"/home/{rdp_user}"
     run(f"sudo mkdir -p {user_home}/.config {user_home}/.cache")
+    run(f"sudo rm -f {user_home}/.xsession")
 
-    # اسکریپت راه‌اندازی مستقیم XFCE با تزریق اجباری XDG_CONFIG_DIRS به محیط D-Bus
-    startwm_content = (
-        "#!/bin/sh\n"
-        "exec >> /tmp/xfce_boot.log 2>&1\n"
-        "if test -r /etc/profile; then\n"
-        "    . /etc/profile\n"
-        "fi\n"
-        "if test -r ~/.profile; then\n"
-        "    . ~/.profile\n"
-        "fi\n"
-        "unset DBUS_SESSION_BUS_ADDRESS\n"
-        "unset DBUS_SESSION_BUS_PID\n"
-        "unset XDG_RUNTIME_DIR\n"
-        "unset SESSION_MANAGER\n"
-        "export XDG_CONFIG_DIRS=/etc/xdg\n"
-        "export XDG_DATA_DIRS=/usr/local/share:/usr/share\n"
-        "export XDG_CURRENT_DESKTOP=XFCE\n"
-        "export XDG_SESSION_DESKTOP=xfce\n"
-        "export XDG_SESSION_TYPE=x11\n"
-        "exec dbus-run-session -- sh -c '\n"
-        "    export XDG_CONFIG_DIRS=/etc/xdg\n"
-        "    export XDG_DATA_DIRS=/usr/local/share:/usr/share\n"
-        "    dbus-update-activation-environment --all >/dev/null 2>&1 || true\n"
-        "    exec xfce4-session\n"
-        "'\n"
-    )
+    # اسکریپت راه‌اندازی اختصاصی XFCE با باس D-Bus مستقل و اجرای مستقیم xfconfd
+    startwm_content = """#!/bin/sh
+exec > "$HOME/.xsession-errors" 2>&1
+
+if test -r /etc/profile; then
+    . /etc/profile
+fi
+if test -r "$HOME/.profile"; then
+    . "$HOME/.profile"
+fi
+
+unset DBUS_SESSION_BUS_ADDRESS
+unset DBUS_SESSION_BUS_PID
+unset SESSION_MANAGER
+
+UID_NUM=$(id -u)
+if [ -d "/run/user/$UID_NUM" ] && [ -w "/run/user/$UID_NUM" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$UID_NUM"
+else
+    export XDG_RUNTIME_DIR="/tmp/runtime-$USER"
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 700 "$XDG_RUNTIME_DIR"
+fi
+
+export XDG_CONFIG_DIRS="/etc/xdg"
+export XDG_DATA_DIRS="/usr/local/share:/usr/share"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_CURRENT_DESKTOP="XFCE"
+export XDG_SESSION_DESKTOP="xfce"
+export XDG_SESSION_TYPE="x11"
+
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
+DBUS_ADDR=$(dbus-daemon --session --fork --print-address)
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+
+XFCONFD_BIN=$(find /usr/lib -name xfconfd 2>/dev/null | head -n 1)
+if [ -n "$XFCONFD_BIN" ] && [ -x "$XFCONFD_BIN" ]; then
+    "$XFCONFD_BIN" &
+    sleep 1
+fi
+
+exec /usr/bin/startxfce4
+"""
 
     with open("/tmp/startwm.sh", "w", encoding="utf-8") as f:
         f.write(startwm_content)
@@ -64,8 +84,8 @@ def main():
     run("sudo cp /tmp/startwm.sh /etc/xrdp/startwm.sh")
     run("sudo chmod +x /etc/xrdp/startwm.sh")
 
-    run(f"sudo cp /tmp/startwm.sh {user_home}/.xsession")
-    run(f"sudo chmod +x {user_home}/.xsession")
+    run(f"sudo cp /tmp/startwm.sh {user_home}/startwm.sh")
+    run(f"sudo chmod +x {user_home}/startwm.sh")
     run(f"sudo chown -R {rdp_user}:{rdp_user} {user_home}")
 
     # دادن دسترسی کامل پوشه ریپازیتوری به کاربر milad و ساخت میانبر ~/project
