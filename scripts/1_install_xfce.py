@@ -21,49 +21,41 @@ def main():
         env=env,
     )
 
-    # ساخت استاندارد کاربر milad و اعطای دسترسی کامل sudo
+    # ساخت کاربر milad با گروه‌های دسکتاپ و دسترسی sudo بدون رمز
     run(f'id -u {rdp_user} >/dev/null 2>&1 || sudo adduser --disabled-password --gecos "" {rdp_user}')
     run(f"sudo usermod -aG sudo,adm,audio,video,plugdev,netdev {rdp_user}")
     run(f'echo "{rdp_user}:{rdp_pass}" | sudo chpasswd')
     run(f'echo "{rdp_user} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/{rdp_user} >/dev/null')
     run(f"sudo chmod 0440 /etc/sudoers.d/{rdp_user}")
 
-    # فعال‌سازی نشست کاربری systemd و سوکت D-Bus برای کاربر جدید
-    uid = subprocess.check_output(f"id -u {rdp_user}", shell=True, text=True).strip()
-    run(f"sudo loginctl enable-linger {rdp_user} || true")
-    run(f"sudo systemctl start user@{uid}.service || true")
+    # آماده‌سازی پوشه‌های تنظیمات کاربر با مالکیت صحیح برای xfconfd
+    user_home = f"/home/{rdp_user}"
+    run(f"sudo mkdir -p {user_home}/.config {user_home}/.cache")
+    with open("/tmp/user_xsession", "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\nexport XDG_CONFIG_DIRS=/etc/xdg\nexec xfce4-session\n")
+    run(f"sudo cp /tmp/user_xsession {user_home}/.xsession")
+    run(f"sudo chmod +x {user_home}/.xsession")
+    run(f"sudo chown -R {rdp_user}:{rdp_user} {user_home}")
 
-    # اسکریپت اجرای مستقیم XFCE با D-Bus پایدار
-    session_launcher = (
+    # حذف اجباری سوکت ناقص pam_systemd تا Xsession یک D-Bus سالم با dbus-launch بسازد
+    startwm_content = (
         "#!/bin/sh\n"
-        "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        "if test -r /etc/profile; then\n"
+        "    . /etc/profile\n"
+        "fi\n"
+        "if test -r ~/.profile; then\n"
+        "    . ~/.profile\n"
+        "fi\n"
+        "unset DBUS_SESSION_BUS_ADDRESS\n"
+        "unset XDG_RUNTIME_DIR\n"
         "export XDG_CONFIG_DIRS=/etc/xdg\n"
         "export XDG_DATA_DIRS=/usr/local/share:/usr/share\n"
-        "export XDG_SESSION_TYPE=x11\n"
-        "export XDG_CURRENT_DESKTOP=XFCE\n"
-        "\n"
-        "UID_NUM=$(id -u)\n"
-        'if [ -S "/run/user/$UID_NUM/bus" ]; then\n'
-        '    export XDG_RUNTIME_DIR="/run/user/$UID_NUM"\n'
-        '    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_NUM/bus"\n'
-        "else\n"
-        "    unset XDG_RUNTIME_DIR\n"
-        "    DBUS_ADDR=$(dbus-daemon --session --fork --print-address)\n"
-        '    export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"\n'
-        "fi\n"
-        "\n"
-        "exec xfce4-session\n"
+        "test -x /etc/X11/Xsession && exec /etc/X11/Xsession\n"
+        "exec /bin/sh /etc/X11/Xsession\n"
     )
-
-    user_home = f"/home/{rdp_user}"
-    with open("/tmp/xfce_session_launcher.sh", "w", encoding="utf-8") as f:
-        f.write(session_launcher)
-
-    run(f"sudo cp /tmp/xfce_session_launcher.sh {user_home}/.xsession")
-    run(f"sudo chmod +x {user_home}/.xsession")
-    run(f"sudo chown {rdp_user}:{rdp_user} {user_home}/.xsession")
-
-    run("sudo cp /tmp/xfce_session_launcher.sh /etc/xrdp/startwm.sh")
+    with open("/tmp/startwm.sh", "w", encoding="utf-8") as f:
+        f.write(startwm_content)
+    run("sudo cp /tmp/startwm.sh /etc/xrdp/startwm.sh")
     run("sudo chmod +x /etc/xrdp/startwm.sh")
 
     # دادن دسترسی کامل پوشه ریپازیتوری به کاربر milad و ساخت میانبر ~/project
