@@ -21,32 +21,52 @@ def main():
         env=env,
     )
 
-    run("sudo service dbus start || true")
-
-    # ساخت کاربر milad و اعطای دسترسی sudo بدون رمز
-    run(f"id -u {rdp_user} >/dev/null 2>&1 || sudo useradd -m -s /bin/bash -G sudo {rdp_user}")
+    # ساخت کاربر milad با گروه‌های استاندارد دسکتاپ و دسترسی sudo بدون رمز
+    run(
+        f"id -u {rdp_user} >/dev/null 2>&1 || "
+        f"sudo useradd -m -s /bin/bash -G sudo,adm,audio,video,plugdev,netdev {rdp_user}"
+    )
     run(f'echo "{rdp_user}:{rdp_pass}" | sudo chpasswd')
     run(f'echo "{rdp_user} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/{rdp_user} >/dev/null')
     run(f"sudo chmod 0440 /etc/sudoers.d/{rdp_user}")
 
-    user_home = f"/home/{rdp_user}"
-    session_script = (
-        "#!/bin/sh\n"
-        "unset DBUS_SESSION_BUS_ADDRESS\n"
-        "unset XDG_RUNTIME_DIR\n"
-        "export XDG_CONFIG_DIRS=/etc/xdg:/etc/xdg/xfce4\n"
-        "export XDG_DATA_DIRS=/usr/share:/usr/local/share\n"
-        "exec dbus-run-session -- startxfce4\n"
-    )
-    with open("/tmp/user_xsession", "w", encoding="utf-8") as f:
-        f.write(session_script)
+    # آماده‌سازی دایرکتوری Runtime کاربر برای نشست D-Bus
+    uid = subprocess.check_output(f"id -u {rdp_user}", shell=True, text=True).strip()
+    run(f"sudo mkdir -p /run/user/{uid}")
+    run(f"sudo chown {rdp_user}:{rdp_user} /run/user/{uid}")
+    run(f"sudo chmod 700 /run/user/{uid}")
+    run(f"sudo loginctl enable-linger {rdp_user} 2>/dev/null || true")
 
+    # تنظیم فایل .xsession کاربر
+    user_home = f"/home/{rdp_user}"
+    with open("/tmp/user_xsession", "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\nexport XDG_CONFIG_DIRS=/etc/xdg\nexec xfce4-session\n")
     run(f"sudo cp /tmp/user_xsession {user_home}/.xsession")
     run(f"sudo chmod +x {user_home}/.xsession")
     run(f"sudo chown {rdp_user}:{rdp_user} {user_home}/.xsession")
 
-    # تنظیم startwm.sh برای پشتیبانی کامل XRDP از نشست D-Bus
-    run("sudo cp /tmp/user_xsession /etc/xrdp/startwm.sh")
+    # بازگرداندن startwm.sh استاندارد اوبونتو با پاک‌سازی سوکت مرده D-Bus
+    startwm_content = (
+        "#!/bin/sh\n"
+        "if test -r /etc/profile; then\n"
+        "    . /etc/profile\n"
+        "fi\n"
+        "if test -r ~/.profile; then\n"
+        "    . ~/.profile\n"
+        "fi\n"
+        'if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then\n'
+        '    BUS_PATH=$(echo "$DBUS_SESSION_BUS_ADDRESS" | sed -n "s/^unix:path=//p")\n'
+        '    if [ -n "$BUS_PATH" ] && [ ! -S "$BUS_PATH" ]; then\n'
+        "        unset DBUS_SESSION_BUS_ADDRESS\n"
+        "    fi\n"
+        "fi\n"
+        "export XDG_CONFIG_DIRS=/etc/xdg\n"
+        "test -x /etc/X11/Xsession && exec /etc/X11/Xsession\n"
+        "exec /bin/sh /etc/X11/Xsession\n"
+    )
+    with open("/tmp/startwm.sh", "w", encoding="utf-8") as f:
+        f.write(startwm_content)
+    run("sudo cp /tmp/startwm.sh /etc/xrdp/startwm.sh")
     run("sudo chmod +x /etc/xrdp/startwm.sh")
 
     # دادن دسترسی کامل پوشه ریپازیتوری به کاربر milad و ساخت میانبر ~/project
