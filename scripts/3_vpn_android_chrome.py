@@ -14,6 +14,7 @@ import urllib.request
 CF_ACCOUNT_ID = "9f710cc84c5dc13348557e9547e1153f"
 CF_NAMESPACE_ID = "f117b3acb7964b60b81eb4e0f2a38521"
 CF_KV_KEY = "used_ips"
+LOCAL_FALLBACK_FILE = "/tmp/used_vpngate_fallback.json"
 
 VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 CONNECT_TIMEOUT = 30
@@ -56,11 +57,32 @@ def get_cf_token():
     return token
 
 
+def load_local_fallback():
+    if os.path.exists(LOCAL_FALLBACK_FILE):
+        try:
+            with open(LOCAL_FALLBACK_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("used_ips"), list):
+                    return data["used_ips"]
+        except Exception:
+            pass
+    return []
+
+
+def save_local_fallback(ips):
+    try:
+        with open(LOCAL_FALLBACK_FILE, "w", encoding="utf-8") as f:
+            json.dump({"used_ips": list(dict.fromkeys(ips))}, f)
+    except Exception:
+        pass
+
+
 def load_history():
+    local_ips = load_local_fallback()
     token = get_cf_token()
     if not token:
-        print("[!] هشدار: توکن CF_API_TOKEN در متغیرهای محیطی یافت نشد.")
-        return {"used_ips": []}
+        print("[!] هشدار: توکن CF_API_TOKEN یافت نشد (استفاده از حافظه موقت تا زمان تنظیم توکن).")
+        return {"used_ips": local_ips}
 
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
@@ -75,24 +97,31 @@ def load_history():
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and isinstance(data.get("used_ips"), list):
-                return data
+                merged = list(dict.fromkeys(data["used_ips"] + local_ips))
+                save_local_fallback(merged)
+                return {"used_ips": merged}
     except urllib.error.HTTPError as e:
         if e.code != 404:
             print(f"[!] خطا در خواندن حافظه کلودفلر ({e.code})")
     except Exception as e:
         print(f"[!] خطای شبکه هنگام خواندن از کلودفلر: {e}")
 
-    return {"used_ips": []}
+    return {"used_ips": local_ips}
 
 
 def save_history(history):
+    merged_ips = list(dict.fromkeys(load_local_fallback() + history.get("used_ips", [])))
+    save_local_fallback(merged_ips)
+    history["used_ips"] = merged_ips
+
     token = get_cf_token()
     if not token:
         return
 
     remote = load_history()
-    merged_ips = list(dict.fromkeys(remote.get("used_ips", []) + history.get("used_ips", [])))
+    merged_ips = list(dict.fromkeys(remote.get("used_ips", []) + merged_ips))
     history["used_ips"] = merged_ips
+    save_local_fallback(merged_ips)
 
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
@@ -388,7 +417,7 @@ major_ver = os.environ["CDP_MAJOR"]
 full_ver = os.environ["CDP_FULL"]
 
 browser_ws = None
-for _ in range(50):
+for _ in range(60):
     try:
         with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=1) as r:
             info = json.loads(r.read().decode("utf-8"))
@@ -607,6 +636,7 @@ def wipe_all_chrome_traces(temp_dir):
     for path in [
         os.path.expanduser("~/.config/google-chrome"),
         os.path.expanduser("~/.cache/google-chrome"),
+        os.path.expanduser("~/.pki"),
     ]:
         shutil.rmtree(path, ignore_errors=True)
     print("[+] مرورگر کاملاً خام شد.")
@@ -625,15 +655,23 @@ def launch_android_chrome_and_wait(timezone_str, country_code):
     )
 
     current_user = os.environ.get("USER", "milad")
+    user_home = os.path.expanduser(f"~{current_user}")
     display = detect_active_display(current_user)
-    xauth = os.environ.get("XAUTHORITY", os.path.expanduser(f"~{current_user}/.Xauthority"))
+    xauth = os.environ.get("XAUTHORITY", f"{user_home}/.Xauthority")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/runtime-{current_user}")
+    os.makedirs(runtime_dir, exist_ok=True)
+    chrome_err_log = os.path.join(user_home, ".chrome_launch.log")
 
     chrome_cmd = [
         "sudo", "ip", "netns", "exec", NETNS_NAME,
-        "sudo", "-u", current_user,
+        "sudo", "-H", "-u", current_user,
         "env",
+        f"HOME={user_home}",
+        f"USER={current_user}",
+        f"LOGNAME={current_user}",
         f"DISPLAY={display}",
         f"XAUTHORITY={xauth}",
+        f"XDG_RUNTIME_DIR={runtime_dir}",
         f"TZ={timezone_str}",
         f"LANG={primary_lang.replace('-', '_')}.UTF-8",
         "google-chrome",
@@ -659,14 +697,21 @@ def launch_android_chrome_and_wait(timezone_str, country_code):
 
     print(f"[*] اجرای Google Chrome {full_ver} در حالت اندروید بومی دائمی بدون نشت...")
     cdp_proc = None
+    start_ts = time.monotonic()
     try:
-        browser_proc = subprocess.Popen(
-            chrome_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        cdp_proc = start_persistent_android_cdp_daemon(timezone_str, lang_header, android_ua, major_ver, full_ver)
-        browser_proc.wait()
+        with open(chrome_err_log, "w", encoding="utf-8") as err_fp:
+            browser_proc = subprocess.Popen(
+                chrome_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fp,
+            )
+            cdp_proc = start_persistent_android_cdp_daemon(timezone_str, lang_header, android_ua, major_ver, full_ver)
+            browser_proc.wait()
+        if time.monotonic() - start_ts < 3 and os.path.exists(chrome_err_log):
+            with open(chrome_err_log, "r", encoding="utf-8", errors="ignore") as f:
+                err_txt = f.read().strip()
+            if err_txt:
+                print(f"[!] پیام توقف زودهنگام کروم:\n{err_txt[:400]}")
     finally:
         if cdp_proc and cdp_proc.poll() is None:
             cdp_proc.terminate()
