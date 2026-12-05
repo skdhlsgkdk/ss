@@ -44,6 +44,10 @@ def ensure_dependencies():
         pkgs.append("openvpn")
     if shutil.which("curl") is None:
         pkgs.append("curl")
+    if not os.path.exists("/usr/share/fonts/truetype/roboto"):
+        pkgs.append("fonts-roboto")
+    if not os.path.exists("/usr/share/fonts/opentype/noto"):
+        pkgs.append("fonts-noto-cjk")
     if pkgs:
         subprocess.run(
             f"sudo apt-get update -y && sudo apt-get install -y {' '.join(pkgs)} tzdata iproute2",
@@ -51,26 +55,34 @@ def ensure_dependencies():
             check=True,
         )
     if not os.path.exists("/dev/net/tun"):
-        os.makedirs("/dev/net", exist_ok=True)
-        subprocess.run("sudo mknod /dev/net/tun c 10 200 && sudo chmod 600 /dev/net/tun", shell=True, check=False)
+        subprocess.run(
+            "sudo mkdir -p /dev/net && sudo mknod /dev/net/tun c 10 200 && sudo chmod 600 /dev/net/tun",
+            shell=True,
+            check=False,
+        )
 
 
-def setup_isolated_netns(dns_list=None):
+def get_real_chrome_version():
+    try:
+        out = subprocess.check_output(["google-chrome", "--version"], text=True).strip()
+        m = re.search(r"(\d+)\.(\d+\.\d+\.\d+)", out)
+        if m:
+            return m.group(1), f"{m.group(1)}.{m.group(2)}"
+    except Exception:
+        pass
+    return "158", "158.0.0.0"
+
+
+def setup_isolated_netns():
     cleanup_netns()
-    if not dns_list:
-        dns_list = ["1.1.1.1", "8.8.8.8"]
-
-    os.makedirs(f"/etc/netns/{NETNS_NAME}", exist_ok=True)
     subprocess.run(f"sudo mkdir -p /etc/netns/{NETNS_NAME}", shell=True, check=True)
-    dns_content = "\n".join([f"nameserver {d}" for d in dns_list]) + "\n"
     with open("/tmp/vpnns_resolv.conf", "w", encoding="utf-8") as f:
-        f.write(dns_content)
+        f.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     subprocess.run(f"sudo cp /tmp/vpnns_resolv.conf /etc/netns/{NETNS_NAME}/resolv.conf", shell=True, check=True)
 
     subprocess.run(f"sudo ip netns add {NETNS_NAME}", shell=True, check=True)
     subprocess.run(f"sudo ip netns exec {NETNS_NAME} ip link set lo up", shell=True, check=True)
 
-    # ایجاد پل ارتباطی veth برای دسترسی OpenVPN داخل netns به اینترنت میزبان
     subprocess.run("sudo ip link add veth_host type veth peer name veth_vpn", shell=True, check=True)
     subprocess.run(f"sudo ip link set veth_vpn netns {NETNS_NAME}", shell=True, check=True)
     subprocess.run("sudo ip addr add 10.200.200.1/24 dev veth_host", shell=True, check=True)
@@ -82,6 +94,16 @@ def setup_isolated_netns(dns_list=None):
 
     subprocess.run("sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null", shell=True, check=True)
     subprocess.run(
+        "sudo iptables -C FORWARD -i veth_host -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD 1 -i veth_host -j ACCEPT",
+        shell=True,
+        check=True,
+    )
+    subprocess.run(
+        "sudo iptables -C FORWARD -o veth_host -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD 1 -o veth_host -j ACCEPT",
+        shell=True,
+        check=True,
+    )
+    subprocess.run(
         "sudo iptables -t nat -C POSTROUTING -s 10.200.200.0/24 -j MASQUERADE 2>/dev/null || "
         "sudo iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -j MASQUERADE",
         shell=True,
@@ -89,19 +111,29 @@ def setup_isolated_netns(dns_list=None):
     )
 
 
+def enable_strict_vpn_killswitch(vpn_server_ip, dns_list):
+    if not dns_list:
+        dns_list = ["1.1.1.1"]
+    with open("/tmp/vpnns_resolv.conf", "w", encoding="utf-8") as f:
+        for d in dns_list:
+            f.write(f"nameserver {d}\n")
+    subprocess.run(f"sudo cp /tmp/vpnns_resolv.conf /etc/netns/{NETNS_NAME}/resolv.conf", shell=True, check=True)
+
+    cmds = [
+        f"sudo ip netns exec {NETNS_NAME} iptables -P OUTPUT DROP",
+        f"sudo ip netns exec {NETNS_NAME} iptables -A OUTPUT -o lo -j ACCEPT",
+        f"sudo ip netns exec {NETNS_NAME} iptables -A OUTPUT -o tun0 -j ACCEPT",
+        f"sudo ip netns exec {NETNS_NAME} iptables -A OUTPUT -o veth_vpn -d {vpn_server_ip} -j ACCEPT",
+        f"sudo ip netns exec {NETNS_NAME} iptables -t mangle -A POSTROUTING -o tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+    ]
+    for c in cmds:
+        subprocess.run(c, shell=True, check=False)
+
+
 def cleanup_netns():
     subprocess.run("sudo pkill -9 openvpn 2>/dev/null || true", shell=True, check=False)
     subprocess.run(f"sudo ip netns del {NETNS_NAME} 2>/dev/null || true", shell=True, check=False)
     subprocess.run("sudo ip link del veth_host 2>/dev/null || true", shell=True, check=False)
-
-
-def update_netns_dns(dns_list):
-    if not dns_list:
-        dns_list = ["1.1.1.1", "8.8.8.8"]
-    dns_content = "\n".join([f"nameserver {d}" for d in dns_list]) + "\n"
-    with open("/tmp/vpnns_resolv.conf", "w", encoding="utf-8") as f:
-        f.write(dns_content)
-    subprocess.run(f"sudo cp /tmp/vpnns_resolv.conf /etc/netns/{NETNS_NAME}/resolv.conf", shell=True, check=True)
 
 
 def load_history():
@@ -175,18 +207,86 @@ def fetch_vpngate_servers():
         try:
             ovpn_text = base64.b64decode(b64_cfg).decode("utf-8", errors="ignore")
             score = int(row.get("Score") or 0)
+            is_tcp = "proto tcp" in ovpn_text.lower()
             servers.append({
                 "ip": ip,
                 "country": row.get("CountryLong", ""),
                 "country_code": row.get("CountryShort", ""),
                 "score": score,
+                "is_tcp": is_tcp,
                 "ovpn": ovpn_text,
             })
         except Exception:
             continue
 
-    servers.sort(key=lambda x: x["score"], reverse=True)
-    return servers
+    servers.sort(key=lambda x: (x["is_tcp"], x["score"]), reverse=True)
+
+    buckets = {}
+    for s in servers:
+        prefix = ".".join(s["ip"].split(".")[:2])
+        buckets.setdefault(prefix, []).append(s)
+
+    diversified = []
+    while buckets:
+        for prefix in list(buckets.keys()):
+            diversified.append(buckets[prefix].pop(0))
+            if not buckets[prefix]:
+                del buckets[prefix]
+
+    return diversified
+
+
+def is_tun_connected():
+    res = subprocess.run(
+        ["sudo", "ip", "netns", "exec", NETNS_NAME, "ip", "-4", "addr", "show", "tun0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return "inet " in res.stdout
+
+
+def connect_openvpn_blind_wait(ovpn_content, timeout_sec=30):
+    ovpn_file = "/tmp/active_vpngate.ovpn"
+    log_file = "/tmp/active_vpngate.log"
+    with open(ovpn_file, "w", encoding="utf-8") as f:
+        f.write(ovpn_content)
+    subprocess.run(["sudo", "rm", "-f", log_file], check=False)
+
+    cmd = [
+        "sudo", "ip", "netns", "exec", NETNS_NAME,
+        "openvpn",
+        "--config", ovpn_file,
+        "--log", log_file,
+        "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC",
+        "--tls-cert-profile", "insecure",
+        "--connect-retry", "2", "5",
+        "--resolv-retry", "infinite",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    start_time = time.monotonic()
+    while time.monotonic() - start_time < timeout_sec:
+        if is_tun_connected():
+            pushed_dns = []
+            if os.path.exists(log_file):
+                try:
+                    with open(log_file, "r", encoding="utf-8", errors="ignore") as lf:
+                        log_txt = lf.read()
+                    for d in re.findall(r"dhcp-option DNS (\d+\.\d+\.\d+\.\d+)", log_txt):
+                        if d not in pushed_dns:
+                            pushed_dns.append(d)
+                except Exception:
+                    pass
+            return proc, pushed_dns
+        time.sleep(1)
+
+    subprocess.run("sudo pkill -9 openvpn 2>/dev/null || true", shell=True, check=False)
+    return None, []
 
 
 def set_system_timezone(tz_name):
@@ -197,78 +297,231 @@ def set_system_timezone(tz_name):
         subprocess.run(f"sudo ln -sf {zone_path} /etc/localtime", shell=True, check=False)
 
 
-def build_android_spoof_extension(base_dir, lang_tag):
-    ext_dir = os.path.join(base_dir, "android_spoof_ext")
-    os.makedirs(ext_dir, exist_ok=True)
+def start_persistent_android_cdp_daemon(timezone_str, lang_header, android_ua, major_ver, full_ver):
+    cdp_daemon = r"""
+import base64
+import json
+import os
+import socket
+import time
+import urllib.request
 
-    manifest = {
-        "manifest_version": 3,
-        "name": "Android Env Helper",
-        "version": "1.0",
-        "content_scripts": [
-            {
-                "matches": ["<all_urls>"],
-                "js": ["spoof.js"],
-                "run_at": "document_start",
-                "all_frames": True,
-                "world": "MAIN",
-            }
-        ],
-    }
-    with open(os.path.join(ext_dir, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f)
+tz = os.environ["CDP_TZ"]
+lang_header = os.environ["CDP_LANG"]
+ua = os.environ["CDP_UA"]
+major_ver = os.environ["CDP_MAJOR"]
+full_ver = os.environ["CDP_FULL"]
 
-    primary_lang = lang_tag.split(",")[0]
-    spoof_js = f"""
-    (() => {{
-        const defineProp = (obj, prop, val) => {{
-            try {{
-                Object.defineProperty(obj, prop, {{ get: () => val, configurable: true }});
-            }} catch (e) {{}}
-        }};
-        defineProp(navigator, 'platform', 'Linux armv8l');
-        defineProp(navigator, 'maxTouchPoints', 5);
-        defineProp(navigator, 'language', '{primary_lang}');
-        defineProp(navigator, 'languages', ['{primary_lang}', 'en-US']);
-        defineProp(navigator, 'userAgentData', {{
-            brands: [
-                {{ brand: 'Chromium', version: '131' }},
-                {{ brand: 'Google Chrome', version: '131' }},
-                {{ brand: 'Not_A Brand', version: '24' }}
-            ],
-            mobile: true,
-            platform: 'Android',
-            getHighEntropyValues: async () => ({{
-                architecture: 'arm',
-                bitness: '64',
-                brands: [
-                    {{ brand: 'Chromium', version: '131' }},
-                    {{ brand: 'Google Chrome', version: '131' }},
-                    {{ brand: 'Not_A Brand', version: '24' }}
-                ],
-                fullVersionList: [
-                    {{ brand: 'Chromium', version: '131.0.6778.135' }},
-                    {{ brand: 'Google Chrome', version: '131.0.6778.135' }}
-                ],
-                mobile: true,
-                model: 'SM-S918B',
-                platform: 'Android',
-                platformVersion: '14.0.0',
-                uaFullVersion: '131.0.6778.135'
-            }})
-        }});
-        defineProp(screen, 'width', 412);
-        defineProp(screen, 'height', 915);
-        defineProp(screen, 'availWidth', 412);
-        defineProp(screen, 'availHeight', 915);
-        defineProp(screen, 'colorDepth', 24);
-        defineProp(screen, 'pixelDepth', 24);
-    }})();
-    """
-    with open(os.path.join(ext_dir, "spoof.js"), "w", encoding="utf-8") as f:
-        f.write(spoof_js)
+browser_ws = None
+for _ in range(50):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=1) as r:
+            info = json.loads(r.read().decode("utf-8"))
+        if "webSocketDebuggerUrl" in info:
+            browser_ws = info["webSocketDebuggerUrl"]
+            break
+    except Exception:
+        time.sleep(0.2)
 
-    return ext_dir
+if not browser_ws:
+    raise SystemExit(1)
+
+ws_path = browser_ws.split("127.0.0.1:9222", 1)[1]
+sock = socket.create_connection(("127.0.0.1", 9222), timeout=10)
+sock.settimeout(None)
+key = base64.b64encode(os.urandom(16)).decode("ascii")
+handshake = (
+    f"GET {ws_path} HTTP/1.1\r\n"
+    f"Host: 127.0.0.1:9222\r\n"
+    f"Upgrade: websocket\r\n"
+    f"Connection: Upgrade\r\n"
+    f"Sec-WebSocket-Key: {key}\r\n"
+    f"Sec-WebSocket-Version: 13\r\n\r\n"
+).encode("ascii")
+sock.sendall(handshake)
+
+buf = b""
+while b"\r\n\r\n" not in buf:
+    chunk = sock.recv(1024)
+    if not chunk:
+        raise SystemExit(1)
+    buf += chunk
+
+cmd_counter = 0
+def send_cdp(method, params=None, session_id=None):
+    global cmd_counter
+    cmd_counter += 1
+    payload = {"id": cmd_counter, "method": method}
+    if params is not None:
+        payload["params"] = params
+    if session_id is not None:
+        payload["sessionId"] = session_id
+    raw = json.dumps(payload).encode("utf-8")
+    mask = os.urandom(4)
+    n = len(raw)
+    if n < 126:
+        hdr = bytes([0x81, 0x80 | n])
+    elif n < 65536:
+        hdr = bytes([0x81, 0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([0x81, 0x80 | 127]) + n.to_bytes(8, "big")
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+    sock.sendall(hdr + mask + masked)
+
+def recv_exact(n):
+    out = b""
+    while len(out) < n:
+        c = sock.recv(n - len(out))
+        if not c:
+            return None
+        out += c
+    return out
+
+def recv_cdp():
+    while True:
+        hdr = recv_exact(2)
+        if not hdr:
+            return None
+        opcode = hdr[0] & 0x0F
+        masked = (hdr[1] & 0x80) != 0
+        n = hdr[1] & 0x7F
+        if n == 126:
+            ext = recv_exact(2)
+            if not ext:
+                return None
+            n = int.from_bytes(ext, "big")
+        elif n == 127:
+            ext = recv_exact(8)
+            if not ext:
+                return None
+            n = int.from_bytes(ext, "big")
+        mask_key = recv_exact(4) if masked else b""
+        data = recv_exact(n)
+        if data is None:
+            return None
+        if masked:
+            data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+        if opcode == 8:
+            return None
+        if opcode == 9:
+            sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+            continue
+        if opcode == 1:
+            return json.loads(data.decode("utf-8", errors="ignore"))
+
+brands = [
+    {"brand": "Chromium", "version": major_ver},
+    {"brand": "Google Chrome", "version": major_ver},
+    {"brand": "Not;A=Brand", "version": "24"},
+]
+full_version_list = [
+    {"brand": "Chromium", "version": full_ver},
+    {"brand": "Google Chrome", "version": full_ver},
+    {"brand": "Not;A=Brand", "version": "24.0.0.0"},
+]
+
+hardware_script = '''
+(() => {
+    const def = (proto, prop, val) => {
+        try { Object.defineProperty(proto, prop, { get: () => val, configurable: true }); } catch (e) {}
+    };
+    def(Navigator.prototype, 'hardwareConcurrency', 8);
+    def(Navigator.prototype, 'deviceMemory', 8);
+    def(Navigator.prototype, 'webdriver', false);
+    const patchGL = (ctx) => {
+        if (!ctx || !ctx.prototype) return;
+        const orig = ctx.prototype.getParameter;
+        ctx.prototype.getParameter = function(p) {
+            if (p === 37445) return 'Qualcomm';
+            if (p === 37446) return 'Adreno (TM) 740';
+            return orig.apply(this, arguments);
+        };
+    };
+    patchGL(window.WebGLRenderingContext);
+    patchGL(window.WebGL2RenderingContext);
+})();
+'''
+
+def apply_android_to_session(session_id, target_type, should_navigate=False):
+    send_cdp("Emulation.setUserAgentOverride", {
+        "userAgent": ua,
+        "acceptLanguage": lang_header,
+        "platform": "Linux armv8l",
+        "userAgentMetadata": {
+            "brands": brands,
+            "fullVersionList": full_version_list,
+            "fullVersion": full_ver,
+            "platform": "Android",
+            "platformVersion": "14.0.0",
+            "architecture": "arm",
+            "model": "SM-S918B",
+            "mobile": True,
+            "bitness": "64",
+            "wow64": False
+        }
+    }, session_id=session_id)
+
+    if target_type in ("page", "iframe"):
+        send_cdp("Emulation.setDeviceMetricsOverride", {
+            "width": 412,
+            "height": 640,
+            "deviceScaleFactor": 2.625,
+            "mobile": True,
+            "screenWidth": 412,
+            "screenHeight": 800,
+            "screenOrientation": {"type": "portraitPrimary", "angle": 0}
+        }, session_id=session_id)
+        send_cdp("Emulation.setTouchEmulationEnabled", {
+            "enabled": True,
+            "maxTouchPoints": 5
+        }, session_id=session_id)
+        send_cdp("Emulation.setTimezoneOverride", {
+            "timezoneId": tz
+        }, session_id=session_id)
+        send_cdp("Page.addScriptToEvaluateOnNewDocument", {
+            "source": hardware_script
+        }, session_id=session_id)
+
+    if should_navigate:
+        send_cdp("Page.navigate", {"url": "https://whoer.net"}, session_id=session_id)
+
+    send_cdp("Runtime.runIfWaitingForDebugger", {}, session_id=session_id)
+
+send_cdp("Target.setAutoAttach", {
+    "autoAttach": True,
+    "waitForDebuggerOnStart": True,
+    "flatten": True
+})
+
+navigated_first_page = False
+while True:
+    msg = recv_cdp()
+    if msg is None:
+        break
+    if msg.get("method") == "Target.attachedToTarget":
+        params = msg.get("params", {})
+        sid = params.get("sessionId")
+        tinfo = params.get("targetInfo", {})
+        ttype = tinfo.get("type", "")
+        if sid:
+            do_nav = False
+            if ttype == "page" and not navigated_first_page:
+                navigated_first_page = True
+                do_nav = True
+            apply_android_to_session(sid, ttype, should_navigate=do_nav)
+"""
+    env_args = [
+        f"CDP_TZ={timezone_str}",
+        f"CDP_LANG={lang_header}",
+        f"CDP_UA={android_ua}",
+        f"CDP_MAJOR={major_ver}",
+        f"CDP_FULL={full_ver}",
+    ]
+    return subprocess.Popen(
+        ["sudo", "ip", "netns", "exec", NETNS_NAME, "env"] + env_args + ["python3", "-c", cdp_daemon],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def wipe_all_chrome_traces(temp_dir):
@@ -284,100 +537,64 @@ def wipe_all_chrome_traces(temp_dir):
     print("[+] مرورگر کاملاً خام شد.")
 
 
-def connect_openvpn_in_netns(ovpn_content, timeout_sec=30):
-    ovpn_file = "/tmp/active_vpngate.ovpn"
-    with open(ovpn_file, "w", encoding="utf-8") as f:
-        f.write(ovpn_content)
-
-    cmd = [
-        "sudo", "ip", "netns", "exec", NETNS_NAME,
-        "openvpn",
-        "--config", ovpn_file,
-        "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC",
-        "--connect-retry-max", "1",
-        "--verb", "3",
-    ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    pushed_dns = []
-    start_time = time.monotonic()
-    connected = False
-    os.set_blocking(proc.stdout.fileno(), False)
-
-    while time.monotonic() - start_time < timeout_sec:
-        if proc.poll() is not None:
-            break
-        try:
-            line = proc.stdout.readline()
-        except Exception:
-            line = ""
-
-        if line:
-            dns_matches = re.findall(r"dhcp-option DNS (\d+\.\d+\.\d+\.\d+)", line)
-            for d in dns_matches:
-                if d not in pushed_dns:
-                    pushed_dns.append(d)
-            if "Initialization Sequence Completed" in line:
-                connected = True
-                break
-        else:
-            time.sleep(0.2)
-
-    if not connected:
-        subprocess.run("sudo pkill -9 openvpn 2>/dev/null || true", shell=True, check=False)
-        return None, []
-
-    return proc, pushed_dns
-
-
 def launch_android_chrome_and_wait(timezone_str, country_code):
     temp_profile = tempfile.mkdtemp(prefix="chrome_android_fresh_")
     lang_header = COUNTRY_LANG_MAP.get(country_code.upper(), "en-US,en;q=0.9")
     primary_lang = lang_header.split(",")[0]
-    ext_dir = build_android_spoof_extension(temp_profile, lang_header)
+    major_ver, full_ver = get_real_chrome_version()
 
     android_ua = (
-        "Mozilla/5.0 (Linux; Android 14; SM-S918B) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Mobile Safari/537.36"
+        f"Mozilla/5.0 (Linux; Android 14; SM-S918B) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major_ver}.0.0.0 Mobile Safari/537.36"
     )
 
-    current_user = os.environ.get("USER", "runner")
+    current_user = os.environ.get("USER", "milad")
     display = os.environ.get("DISPLAY", ":10.0")
+    xauth = os.environ.get("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
 
     chrome_cmd = [
         "sudo", "ip", "netns", "exec", NETNS_NAME,
         "sudo", "-u", current_user,
         "env",
         f"DISPLAY={display}",
+        f"XAUTHORITY={xauth}",
         f"TZ={timezone_str}",
         f"LANG={primary_lang.replace('-', '_')}.UTF-8",
         "google-chrome",
         f"--user-data-dir={temp_profile}",
-        f"--load-extension={ext_dir}",
+        "--remote-debugging-port=9222",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-allow-origins=*",
         f"--user-agent={android_ua}",
         f"--lang={primary_lang}",
-        "--window-size=412,915",
+        "--window-size=430,740",
+        "--touch-events=enabled",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
         "--disable-features=Translate",
-        "--no-sandbox",
-        "https://whoer.net",
+        "about:blank",
     ]
 
-    print("[*] اجرای Google Chrome در حالت اندروید (پنجره را ببندید تا پاک‌سازی و تغییر سرور انجام شود)...")
+    print(f"[*] اجرای Google Chrome {full_ver} در حالت اندروید بومی دائمی بدون نشت...")
+    cdp_proc = None
     try:
-        browser_proc = subprocess.Popen(chrome_cmd)
+        browser_proc = subprocess.Popen(
+            chrome_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        cdp_proc = start_persistent_android_cdp_daemon(timezone_str, lang_header, android_ua, major_ver, full_ver)
         browser_proc.wait()
     finally:
+        if cdp_proc and cdp_proc.poll() is None:
+            cdp_proc.terminate()
         wipe_all_chrome_traces(temp_profile)
 
 
@@ -411,21 +628,22 @@ def main():
                 history["used_ips"].append(ip)
                 save_history(history)
 
-                print(f"\n[*] تلاش برای اتصال به {ip} ({srv['country']}) — مهلت ۳۰ ثانیه...")
+                proto_label = "TCP" if srv["is_tcp"] else "UDP"
+                print(f"\n[*] تلاش آزادانه برای اتصال به {ip} ({srv['country']} - {proto_label}) — مهلت ۳۰ ثانیه...")
                 setup_isolated_netns()
-                vpn_proc, pushed_dns = connect_openvpn_in_netns(srv["ovpn"], CONNECT_TIMEOUT)
+                vpn_proc, pushed_dns = connect_openvpn_blind_wait(srv["ovpn"], CONNECT_TIMEOUT)
 
                 if not vpn_proc:
                     print(f"[-] اتصال به {ip} در ۳۰ ثانیه برقرار نشد. رفتن به سرور بعدی...")
                     cleanup_netns()
                     continue
 
-                update_netns_dns(pushed_dns)
+                enable_strict_vpn_killswitch(ip, pushed_dns)
                 time.sleep(2)
 
                 new_info = get_ip_info(use_netns=True)
                 if not new_info or new_info["ip"] == orig_ip:
-                    print(f"[-] تانل متصل شد اما IP تغییر نکرد ({ip}). رفتن به سرور بعدی...")
+                    print(f"[-] تانل ساخته شد اما اینترنت عبور نکرد ({ip}). رفتن به سرور بعدی...")
                     cleanup_netns()
                     continue
 
