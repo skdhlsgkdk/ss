@@ -28,18 +28,13 @@ def main():
     run(f'echo "{rdp_user} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/{rdp_user} >/dev/null')
     run(f"sudo chmod 0440 /etc/sudoers.d/{rdp_user}")
 
-    # آماده‌سازی پوشه‌های تنظیمات کاربر با مالکیت صحیح برای xfconfd
     user_home = f"/home/{rdp_user}"
     run(f"sudo mkdir -p {user_home}/.config {user_home}/.cache")
-    with open("/tmp/user_xsession", "w", encoding="utf-8") as f:
-        f.write("#!/bin/sh\nexport XDG_CONFIG_DIRS=/etc/xdg\nexec xfce4-session\n")
-    run(f"sudo cp /tmp/user_xsession {user_home}/.xsession")
-    run(f"sudo chmod +x {user_home}/.xsession")
-    run(f"sudo chown -R {rdp_user}:{rdp_user} {user_home}")
 
-    # حذف اجباری سوکت ناقص pam_systemd تا Xsession یک D-Bus سالم با dbus-launch بسازد
+    # اسکریپت راه‌اندازی مستقیم XFCE با تزریق اجباری XDG_CONFIG_DIRS به محیط D-Bus
     startwm_content = (
         "#!/bin/sh\n"
+        "exec >> /tmp/xfce_boot.log 2>&1\n"
         "if test -r /etc/profile; then\n"
         "    . /etc/profile\n"
         "fi\n"
@@ -47,16 +42,31 @@ def main():
         "    . ~/.profile\n"
         "fi\n"
         "unset DBUS_SESSION_BUS_ADDRESS\n"
+        "unset DBUS_SESSION_BUS_PID\n"
         "unset XDG_RUNTIME_DIR\n"
+        "unset SESSION_MANAGER\n"
         "export XDG_CONFIG_DIRS=/etc/xdg\n"
         "export XDG_DATA_DIRS=/usr/local/share:/usr/share\n"
-        "test -x /etc/X11/Xsession && exec /etc/X11/Xsession\n"
-        "exec /bin/sh /etc/X11/Xsession\n"
+        "export XDG_CURRENT_DESKTOP=XFCE\n"
+        "export XDG_SESSION_DESKTOP=xfce\n"
+        "export XDG_SESSION_TYPE=x11\n"
+        "exec dbus-run-session -- sh -c '\n"
+        "    export XDG_CONFIG_DIRS=/etc/xdg\n"
+        "    export XDG_DATA_DIRS=/usr/local/share:/usr/share\n"
+        "    dbus-update-activation-environment --all >/dev/null 2>&1 || true\n"
+        "    exec xfce4-session\n"
+        "'\n"
     )
+
     with open("/tmp/startwm.sh", "w", encoding="utf-8") as f:
         f.write(startwm_content)
+
     run("sudo cp /tmp/startwm.sh /etc/xrdp/startwm.sh")
     run("sudo chmod +x /etc/xrdp/startwm.sh")
+
+    run(f"sudo cp /tmp/startwm.sh {user_home}/.xsession")
+    run(f"sudo chmod +x {user_home}/.xsession")
+    run(f"sudo chown -R {rdp_user}:{rdp_user} {user_home}")
 
     # دادن دسترسی کامل پوشه ریپازیتوری به کاربر milad و ساخت میانبر ~/project
     run("sudo chmod a+x /home/runner /home/runner/work 2>/dev/null || true")
