@@ -30,6 +30,17 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Connect to Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "❌ خطا: سکرت TAILSCALE_AUTHKEY در تنظیمات ریپازیتوری تعریف نشده است."
+            exit 1
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="github-xfce-${{ github.run_id }}" --accept-dns=false
+
       - name: Install XFCE Desktop
         if: ${{ github.event.inputs.auto_setup == 'true' }}
         env:
@@ -39,6 +50,18 @@ jobs:
       - name: Install Google Chrome
         if: ${{ github.event.inputs.auto_setup == 'true' }}
         run: python3 scripts/2_install_chrome.py
+
+      - name: Show RDP Connection Details
+        run: |
+          TS_IP=$(tailscale ip -4)
+          echo "========================================================"
+          echo "✅ مشخصات اتصال به دسکتاپ از طریق RDP (Tailscale):"
+          echo "--------------------------------------------------------"
+          echo "Computer / IP : ${TS_IP}"
+          echo "Port          : 3389"
+          echo "Username      : $USER"
+          echo "Password      : ${{ github.event.inputs.rdp_password }}"
+          echo "========================================================"
 
       - name: Start Interactive Terminal (Web & SSH)
         uses: mxschmitt/action-tmate@v3
@@ -50,8 +73,7 @@ jobs:
           MINUTES="${{ github.event.inputs.session_minutes }}"
           if [ "$MINUTES" -gt 360 ]; then MINUTES=360; fi
           SECONDS_TOTAL=$((MINUTES * 60))
-          echo "=== سرور آماده است. لینک ترمینال در مرحله بالا نمایش داده شده است ==="
-          echo "=== برای پایان دادن دستی به سرور، دستور touch /tmp/stop_server را بزنید ==="
+          echo "سرور تا ${MINUTES} دقیقه روشن می‌ماند. برای توقف دستی: touch /tmp/stop_server"
           ELAPSED=0
           while [ $ELAPSED -lt $SECONDS_TOTAL ]; do
             if [ -f /tmp/stop_server ]; then
@@ -61,3 +83,7 @@ jobs:
             sleep 10
             ELAPSED=$((ELAPSED + 10))
           done
+
+      - name: Disconnect Tailscale
+        if: always()
+        run: sudo tailscale logout || true
